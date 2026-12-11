@@ -12,3 +12,7 @@ session.json
 *.apk
 .idea/
 .vscode/
+
+# 本地密钥（tools/extract_keyvault.py --save 写入 ~/.lynkco_secrets.json）
+.lynkco_secrets.json
+*secrets*.json

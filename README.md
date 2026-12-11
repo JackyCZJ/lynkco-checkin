@@ -7,9 +7,20 @@
 ## 功能
 
 - **交互登录**：本机打开浏览器完成 **GeeTest V4** → 发短信 → 输入验证码 → 保存 session  
-- **签到**：`POST /up/api/v1/user/sign/upgrade`（旧 `/up/api/v1/user/sign` 已下线）  
+- **签到**：4.3.x 新网关 `app-api-gw-toc.lynkco.com` 的
+  `POST /up/api/v1/user/sign/upgrade`，用 App 原生（iOS 版）网关签名
+  （`X-Ca-Key`/`X-Ca-Nonce`/`X-Ca-Timestamp`/`X-Ca-Version`/`token` + HmacSHA256），
+  失败自动回退历史接口
 - **刷新 token**、查签到状态、查用户信息  
+- **诊断**：`selftest`（网关签名/消费者授权探测）、`scene-secret`（4.3.x 场景密钥）、
+  `replay`（重放抓包快照）
 - Session 默认写入 `~/.lynkco_session.json`
+
+> **2026-12 状态（已验证可用）**：4.3.3 把签到写接口迁到新网关并改用 App 原生网关签名，
+> 密钥藏在 APK 的 `libkeyvault.so` 固定槽位里（XOR 混淆）。脚本按 `tools/extract_keyvault.py`
+> 本地提取的密钥（存 `~/.lynkco_secrets.json`，不进仓库）实现 iOS 原生签名；`login → sign` 已端到端跑通
+> （`day/info` 返回 `signStatus:1`）。密钥随版本轮换时用 `tools/extract_keyvault.py`
+> 重新提取，详见 [docs/4.3.3-analysis.md](./docs/4.3.3-analysis.md)。
 
 ## 环境
 
@@ -57,6 +68,21 @@ python3 lynkco_sign.py auto
 | `auto` | 有 token 直接签；否则 refresh 再签 |
 | `geetest` | 只拉极验配置 |
 | `send-sms -m 手机 --browser` | 弹极验后发短信 |
+| `selftest` | 探测 4.3.x 网关签名/消费者授权（不会真签到） |
+| `scene-secret --scene sign` | 拉取 4.3.x 场景签名密钥 |
+| `replay snapshot.json` | 重放抓到的签到请求（headers/body 原样） |
+
+环境变量（4.3.x 网关密钥轮换时可覆盖，无需改代码）：
+
+```text
+LYNKCOSIGN_NATIVE_KEY      App 原生 X-Ca-Key（也可由 tools/extract_keyvault.py --save 写入 ~/.lynkco_secrets.json）
+LYNKCOSIGN_NATIVE_SECRET   对应 secret（同上；仓库不含明文，随版本轮换时重新提取）
+LYNKCOSIGN_CA_KEY          H5 只读接口 key（默认 204644386）
+LYNKCOSIGN_CA_SECRET       对应 secret
+LYNKCOSIGN_GW_BASE         新网关地址（默认 https://app-api-gw-toc.lynkco.com）
+LYNKCOSIGN_APP_VERSION     UA 里的 App 版本（默认 4.3.3）
+LYNKCOSIGN_APP_BUILD       appVersionName（默认 40303000）
+```
 
 全局参数：
 
@@ -127,6 +153,14 @@ python3 lynkco_sign.py auto
 - 网关常量（`APPCODE`、`X-Ca-Key`、签名密钥、`tenantId` 等）来自某版 App/Weex，**官方随时可能更换**。
 - 手机商店版与逆向时版本可能不一致（例如商店 4.1.x vs 其它包 4.2.x），接口行为以线上为准。
 - 签到/登录路径变更后，脚本可能直接 4xx/业务码失败，需再跟包更新。
+- **4.3.3（2026-12）具体变化**：
+  - 签到写接口迁到新网关 `app-api-gw-toc.lynkco.com`，老网关
+    `app-services.lynkco.com.cn` 的 `/up/api/v1/user/sign/upgrade` 现在直接 **502**；
+  - 网关鉴权从 `APPCODE` 转向 `X-Ca-Key` + `HmacSHA256`，且 App 使用**原生消费者 key
+    （203760416）**，签到写接口只认这一组；旧 H5 key（204644386）只能调只读接口；
+  - 新增场景签名 `X-Scene-Code` / `X-Signature` / `X-Sign-Params`、`GET /app/signature/secret`，
+    native 侧（`libkeyvault.so` / `libHttpSecretKey.so`）做密钥保护。
+  - 详细实测与结论：[docs/4.3.3-analysis.md](./docs/4.3.3-analysis.md)。
 
 ### 6. 抓包工具在新系统上的坑（实践记录）
 
@@ -142,15 +176,24 @@ python3 lynkco_sign.py auto
 - 仅供个人学习/自用自动化；滥用接口、绕过风控可能违规并导致封号。
 - 本仓库 **不提供** root 解 pin、改包、绕过官方安全机制的教程。
 
-### 可行工作流（在缺陷下）
+### 可行工作流
 
 ```text
 1. 本机：python3 lynkco_sign.py login -m 手机号   # 浏览器极验 + 短信
 2. 签到：python3 lynkco_sign.py sign / auto
 3. 手机尽量少「重新登录」，以免挤掉脚本 session
 4. 一旦 crowded-out / expired → 重复步骤 1
-5. 定时任务仅在 session 有效时跑 sign；失效就停，别盲刷
+5. 定时任务仅在 session 有效时跑 auto；refreshToken 掉线就停，别盲刷
 ```
+
+定时任务示例（cron，8:10 签到；`auto` 会自动 refresh）：
+
+```cron
+10 8 * * * cd /Users/jacky/Codehub/lynkco-checkin && /usr/bin/python3 lynkco_sign.py auto >> ~/lynkco-checkin.log 2>&1
+```
+
+refreshToken 约 28 天有效；过期后需重新 `login` 一次（极验 + 短信，无法纯无人值守）。
+App 大版本更新后先跑 `python3 lynkco_sign.py selftest` 确认签名链路。
 
 ## 免责声明
 

@@ -1,14 +1,24 @@
 #!/usr/bin/env python3
 """
-领克 App (v4.2.3) 登录 + 签到脚本
+领克 App (v4.3.3) 登录 + 签到脚本
 
 基于 APK / Weex 逆向：
-  - 登录网关: https://app-services.lynkco.com.cn
-  - 签到接口: POST /up/api/v1/user/sign/upgrade  （旧路径 /up/api/v1/user/sign 已下线）
-  - 鉴权: APPCODE / X-Ca 签名 + header.token
+  - 登录网关: https://app-services.lynkco.com.cn（/auth/... 未变）
+  - 业务网关: https://app-api-gw-toc.lynkco.com（4.3.x 起签到等写接口在这里）
+  - 鉴权: App 原生（iOS 版）网关签名：X-Ca-Key/X-Ca-Nonce/X-Ca-Timestamp/
+    X-Ca-Version + token 一起参与 HmacSHA256；老 APPCODE 仅用于登录/刷新兜底
+  - 4.3.3 现状: 签到写接口 = POST 新网关 /up/api/v1/user/sign/upgrade，
+    原生 key=203760416、secret 由 libkeyvault.so 固定槽位静态解出
+    （tools/extract_keyvault.py，可随版本重新提取）；
+    详见 docs/4.3.3-analysis.md
 
 用法示例:
-  # 1) 仅用抓包 token 签到（最稳，注意 --token 放在子命令前面）
+  # 0) 先诊断网关链路（不会真签到）
+  python3 lynkco_sign.py selftest
+  python3 lynkco_sign.py scene-secret --scene sign
+  python3 lynkco_sign.py replay snapshot.json
+
+  # 1) 仅用抓包 token 签到（注意 --token 放在子命令前面）
   python3 lynkco_sign.py --token '你的accessToken' sign
   python3 lynkco_sign.py --token '你的accessToken' sign --status
 
@@ -41,6 +51,7 @@ import base64
 import hashlib
 import hmac
 import json
+import os
 import socket
 import ssl
 import sys
@@ -59,13 +70,72 @@ from urllib.request import Request, urlopen
 # 逆向得到的常量（production）
 # ---------------------------------------------------------------------------
 AUTH_BASE = "https://app-services.lynkco.com.cn"
+# 4.3.x 起：业务写接口（签到等）迁到新 TOC 网关，老网关 app-services 只剩
+# 登录/刷新/查询类只读接口。两边鉴权方式都是阿里云网关 HmacSHA256 签名。
+GW_BASE = os.getenv("LYNKCOSIGN_GW_BASE", "https://app-api-gw-toc.lynkco.com")
 APPCODE = "3fa3314998bd4195a9fe2df3e85e6a12"
+# H5/只读接口用的网关消费者 key（GET 类接口有效）
 X_CA_KEY = "204644386"
 X_CA_SECRET = b"QCl7udM3PB9cOIOwquwPglikFQnzJRsX"
+# App 原生消费者 key：新网关上的签到等写接口只认这一组 key（见 docs/4.3.3-analysis.md）
+NATIVE_CA_KEY = "203760416"
+# 允许用环境变量覆盖，key 随 App 版本轮换时不必改代码
+CA_KEY = os.getenv("LYNKCOSIGN_CA_KEY", X_CA_KEY)
+CA_SECRET = os.getenv("LYNKCOSIGN_CA_SECRET", X_CA_SECRET.decode("utf-8")).encode("utf-8")
 TENANT_ID = "569001643002"
 # Weex env: Authentication: AppId=<cep_app_id>
 CEP_APP_ID = "59701c08ed454a43a9b"
-APP_VERSION = "4.2.3"
+APP_VERSION = os.getenv("LYNKCOSIGN_APP_VERSION", "4.3.3")
+
+# 4.3.x 原生网关密钥（App 自身用的那一组）。仓库里不保存明文：
+#   1) 环境变量 LYNKCOSIGN_NATIVE_KEY / LYNKCOSIGN_NATIVE_SECRET
+#   2) 本地文件 ~/.lynkco_secrets.json（tools/extract_keyvault.py --save 生成）
+# 密钥来自 APK 的 lib/arm64-v8a/libkeyvault.so 固定槽位（XOR 混淆，随版本轮换）。
+NATIVE_APP_KEY = ""
+NATIVE_APP_SECRET = b""
+SECRETS_FILE = Path.home() / ".lynkco_secrets.json"
+NATIVE_UA = "CA_iOS_SDK_2.0"
+IOS_APP_BUILD = os.getenv("LYNKCOSIGN_APP_BUILD", "40303000")
+IOS_SIGNATURE_HEADERS = "X-Ca-Key,X-Ca-Nonce,X-Ca-Signature-Method,X-Ca-Timestamp,X-Ca-Version,token"
+
+
+def _load_native_credentials() -> Tuple[str, bytes]:
+    """取 4.3.x 原生网关 key/secret：环境变量 > ~/.lynkco_secrets.json。"""
+    global NATIVE_APP_KEY, NATIVE_APP_SECRET
+    if NATIVE_APP_KEY and NATIVE_APP_SECRET:
+        return NATIVE_APP_KEY, NATIVE_APP_SECRET
+    key = os.getenv("LYNKCOSIGN_NATIVE_KEY", "").strip()
+    secret = os.getenv("LYNKCOSIGN_NATIVE_SECRET", "").strip()
+    if not (key and secret) and SECRETS_FILE.exists():
+        try:
+            data = json.loads(SECRETS_FILE.read_text(encoding="utf-8"))
+            key = key or str(data.get("nativeAppKey") or "").strip()
+            secret = secret or str(data.get("nativeAppSecret") or "").strip()
+        except (OSError, json.JSONDecodeError):
+            pass
+    if not (key and secret):
+        raise SystemExit(
+            "缺少 4.3.x 原生网关密钥（nativeAppKey/nativeAppSecret）。\n"
+            "  先从 APK 提取并保存到本地（不会进仓库）：\n"
+            "    python3 tools/extract_keyvault.py /path/to/lynkco.apk --save\n"
+            "  或手动设置环境变量：\n"
+            "    export LYNKCOSIGN_NATIVE_KEY=... LYNKCOSIGN_NATIVE_SECRET=...\n"
+            "  详见 docs/4.3.3-analysis.md"
+        )
+    NATIVE_APP_KEY, NATIVE_APP_SECRET = key, secret.encode("utf-8")
+    return NATIVE_APP_KEY, NATIVE_APP_SECRET
+
+# 签到写接口候选（按优先级）：
+#   1) 4.3.x 新网关：真正执行签到的接口（抓包/实测确认）
+#   2) 新网关 secured 变体（部分版本灰度）
+#   3) 4.2.x 老网关 upgrade（现返回 502，仅兜底）
+#   4) 更早的 /user/sign
+SIGN_CANDIDATES: Tuple[Tuple[str, str, str], ...] = (
+    ("POST", GW_BASE, "/up/api/v1/user/sign/upgrade"),
+    ("POST", GW_BASE, "/up/api/v1/user/sign/upgrade/secured"),
+    ("POST", AUTH_BASE, "/up/api/v1/user/sign/upgrade"),
+    ("POST", AUTH_BASE, "/up/api/v1/user/sign"),
+)
 
 # 密码 AES：key/iv 均为 base64(ZGIyMTM5NTYxYzlmZTA2OA==) => db2139561c9fe068
 AES_KEY_B64 = "ZGIyMTM5NTYxYzlmZTA2OA=="
@@ -97,38 +167,52 @@ def _ca_sign_headers(
     path_with_query: str,
     content_type: str = "application/json",
     accept: str = "*/*",
+    key: Optional[str] = None,
+    secret: Optional[bytes] = None,
+    date: str = "",
+    content_md5: str = "",
 ) -> Dict[str, str]:
-    """阿里云 API 网关 HmacSHA256 签名（Weex buildApiSigature 还原）。"""
-    nonce = str(uuid.uuid4())
+    """阿里云 API 网关 HmacSHA256 签名（Weex buildApiSigature 还原）。
+
+    签名串（换行分隔）: METHOD / Accept / Content-MD5 / Content-Type / Date /
+    X-Ca-* 头（按 X-Ca-Signature-Headers 顺序）/ path?query
+    """
+    key = key or CA_KEY
+    secret = secret or CA_SECRET
+    nonce = str(uuid.uuid4()).upper()
     ts = str(int(time.time() * 1000))
     signed = {
-        "X-Ca-Key": X_CA_KEY,
+        "X-Ca-Key": key,
         "X-Ca-Nonce": nonce,
         "X-Ca-Signature-Method": "HmacSHA256",
         "X-Ca-Timestamp": ts,
     }
-    # 与 JS 一致：按插入顺序拼接
     lines = [
         method.upper(),
         accept,
-        "",  # Content-MD5
+        content_md5,
         content_type,
-        "",  # Date
+        date,
     ]
     for k, v in signed.items():
         lines.append(f"{k}:{v}")
     lines.append(path_with_query)
     string_to_sign = "\n".join(lines)
     sig = base64.b64encode(
-        hmac.new(X_CA_SECRET, string_to_sign.encode("utf-8"), hashlib.sha256).digest()
+        hmac.new(secret, string_to_sign.encode("utf-8"), hashlib.sha256).digest()
     ).decode("ascii")
-    return {
+    headers = {
         **signed,
         "X-Ca-Signature-Headers": "X-Ca-Key,X-Ca-Timestamp,X-Ca-Nonce,X-Ca-Signature-Method",
         "X-Ca-Signature": sig,
         "Accept": accept,
         "Content-Type": content_type,
     }
+    if date:
+        headers["Date"] = date
+    if content_md5:
+        headers["Content-MD5"] = content_md5
+    return headers
 
 
 def request(
@@ -712,49 +796,212 @@ def user_info(token: str) -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 # 签到
 # ---------------------------------------------------------------------------
-def sign_in(token: str) -> Dict[str, Any]:
-    """真正的每日签到。
-
-    App/Cordova 现网已改为 POST /up/api/v1/user/sign/upgrade
-    （旧 /up/api/v1/user/sign 会 400「接口请求异常」）。
-    前端 signPut 无 body，header 带 use_security=true。
-    """
-    return request(
-        "POST",
-        "/up/api/v1/user/sign/upgrade",
-        body={},
-        token=token,
-        auth_mode="appcode",
-        use_security=True,
-    )
+def _is_transport_error(resp: Dict[str, Any]) -> bool:
+    """网关/网络层错误（不是业务返回），用于判断是否换下一个候选接口。"""
+    status = resp.get("http_status")
+    msg = str(resp.get("message", ""))
+    if status in (404, 405, 502, 503, 504):
+        return True
+    if resp.get("code") in ("http_error", "network_error", "bad_json"):
+        return True
+    if msg in ("Unauthorized Consumer", "Invalid Key", "Invalid Signature", "Invalid AppKey"):
+        return True
+    return False
 
 
-def sign_status(token: str) -> Dict[str, Any]:
-    """我的页签到状态。"""
+def scene_secret(scene: str, token: Optional[str] = None) -> Dict[str, Any]:
+    """拉取某个 scene 的签名密钥（4.3.x 新增，用 H5 网关 key 调 GET 即可）。"""
     return request(
         "GET",
-        "/up/api/v1/user/sign/day/info",
+        "/app/signature/secret",
         token=token,
-        auth_mode="appcode",
+        auth_mode="ca",
+        extra_headers={"X-Scene-Code": scene},
     )
 
 
-def continue_days(token: str) -> Dict[str, Any]:
-    return request(
+# ---------------------------------------------------------------------------
+# 4.3.x 原生签名（iOS 版报文头，App 自己用的那套）
+#
+# 待签名串（阿里云网关规范，'\n' 分隔）：
+#   METHOD / Accept / Content-MD5 / Content-Type / Date /
+#   X-Ca-Key:x / X-Ca-Nonce:x / X-Ca-Signature-Method:x / X-Ca-Timestamp:x /
+#   X-Ca-Version:1 / token:x / path
+# 签名 = Base64(HMAC-SHA256(待签名串, nativeAppSecret))
+# nativeAppSecret 从 APK 的 libkeyvault.so 固定槽位静态解出（见 tools/extract_keyvault.py）。
+# ---------------------------------------------------------------------------
+def _http_date() -> str:
+    return time.strftime("%a, %d %b %Y %H:%M:%S GMT", time.gmtime())
+
+
+def native_app_headers(device_id: str = "") -> Dict[str, str]:
+    headers = {
+        "User-Agent": NATIVE_UA,
+        "appVersionCode": APP_VERSION,
+        "appVersionName": IOS_APP_BUILD,
+        "publicPlatform": "iOS",
+        "gl_dev_name": "iPhone",
+        "gl_dev_model": "iPhone 15 Pro",
+        "gl_dev_brand": "Apple",
+        "gl_dev_platform": "iOS",
+        "gl_os_version": "27.0.1",
+        "gl_app_version": APP_VERSION,
+        "gl_app_build": IOS_APP_BUILD,
+        "ca_version": "1",
+        "x-requiretoken": "false",
+    }
+    if device_id:
+        headers["gl_dev_id"] = device_id
+    return headers
+
+
+def native_sign_headers(
+    method: str,
+    path: str,
+    token: str = "",
+    body: bytes = b"",
+    accept: str = "application/json",
+    content_type: str = "application/json; charset=UTF-8",
+) -> Dict[str, str]:
+    nonce = str(uuid.uuid4())
+    ts = str(int(time.time() * 1000))
+    date = _http_date()
+    content_md5 = base64.b64encode(hashlib.md5(body).digest()).decode() if body else ""
+    app_key, app_secret = _load_native_credentials()
+    items = [
+        ("X-Ca-Key", app_key),
+        ("X-Ca-Nonce", nonce),
+        ("X-Ca-Signature-Method", "HmacSHA256"),
+        ("X-Ca-Timestamp", ts),
+        ("X-Ca-Version", "1"),
+        ("token", token),
+    ]
+    string_to_sign = (
+        f"{method.upper()}\n{accept}\n{content_md5}\n{content_type}\n{date}\n"
+        + "".join(f"{k}:{v}\n" for k, v in items)
+        + path
+    )
+    signature = base64.b64encode(
+        hmac.new(app_secret, string_to_sign.encode("utf-8"), hashlib.sha256).digest()
+    ).decode("ascii")
+    headers = dict(items)
+    headers.update(
+        {
+            "X-Ca-Signature-Headers": IOS_SIGNATURE_HEADERS,
+            "X-Ca-Signature": signature,
+            "date": date,
+            "accept": accept,
+            "content-type": content_type,
+            "token": token,
+        }
+    )
+    if content_md5:
+        headers["content-md5"] = content_md5
+    return headers
+
+
+def request_native(
+    method: str,
+    path: str,
+    *,
+    token: str = "",
+    body: Optional[bytes] = b"",
+    device_id: str = "",
+    base: str = GW_BASE,
+) -> Dict[str, Any]:
+    """用 App 原生（iOS 版）签名发请求。body 传 b"" 表示无 body；POST 用 b"{}"。"""
+    if not path.startswith("/"):
+        path = "/" + path
+    url = base.rstrip("/") + path
+    data = body if body else None
+    headers = native_sign_headers(method.upper(), path, token=token, body=body or b"")
+    headers.update(native_app_headers(device_id))
+    req = Request(url, data=data, headers=headers, method=method.upper())
+    try:
+        with urlopen(req, timeout=30, context=SSL_CTX) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+    except HTTPError as e:
+        raw = e.read().decode("utf-8", errors="replace")
+        try:
+            payload = json.loads(raw) if raw else {}
+        except json.JSONDecodeError:
+            payload = {"code": "http_error", "message": raw or str(e), "http_status": e.code}
+        ca_msg = e.headers.get("X-Ca-Error-Message") if e.headers else None
+        if ca_msg:
+            payload.setdefault("ca_error", ca_msg)
+        payload.setdefault("http_status", e.code)
+        return payload
+    except URLError as e:
+        return {"code": "network_error", "message": str(e.reason)}
+    try:
+        return json.loads(raw) if raw else {}
+    except json.JSONDecodeError:
+        return {"code": "bad_json", "message": raw[:500]}
+
+
+def gateway_native_get(path: str, token: str, device_id: str = "") -> Dict[str, Any]:
+    return request_native("GET", path, token=token, body=b"", device_id=device_id)
+
+
+def _native_sign_request(
+    method: str, base: str, path: str, token: str, device_id: str = "", body: bytes = b"{}"
+) -> Dict[str, Any]:
+    return request_native(method, path, token=token, body=body, device_id=device_id, base=base)
+
+
+def sign_in(token: str, device_id: str = "") -> Dict[str, Any]:
+    """每日签到：4.3.x 正式接口是 POST 新网关 /up/api/v1/user/sign/upgrade。
+
+    报文用 App 原生（iOS 版）签名，body 固定 b"{}"（带 Content-MD5）。
+    依次尝试新网关与历史接口，失败时把每次响应挂到 `_attempts`。
+    """
+    attempts = []
+    for method, base, path in SIGN_CANDIDATES:
+        resp = _native_sign_request(method, base, path, token, device_id=device_id)
+        attempts.append({"url": base + path, "resp": resp})
+        if not _is_transport_error(resp):
+            resp = dict(resp)
+            resp["_attempts"] = attempts
+            return resp
+    last = dict(attempts[-1]["resp"]) if attempts else {"code": "no_attempt"}
+    last["_attempts"] = attempts
+    return last
+
+
+def _read_with_fallback(
+    method: str, path: str, token: str, body: Any = None, device_id: str = ""
+) -> Dict[str, Any]:
+    """只读接口：先走新网关原生签名，失败回退老网关 APPCODE。"""
+    raw = b""
+    if body is not None:
+        raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    resp = request_native(method, path, token=token, body=raw, device_id=device_id, base=GW_BASE)
+    if not _is_transport_error(resp):
+        return resp
+    return request(method, path, body=body, token=token, auth_mode="appcode")
+
+
+def sign_status(token: str, device_id: str = "") -> Dict[str, Any]:
+    """我的页签到状态（GET /up/api/v1/user/sign/day/info）。"""
+    return _read_with_fallback("GET", "/up/api/v1/user/sign/day/info", token, device_id=device_id)
+
+
+def continue_days(token: str, device_id: str = "") -> Dict[str, Any]:
+    return _read_with_fallback(
         "GET",
         "/up/api/v1/userReward/getContinueDaysAndSignCard",
-        token=token,
-        auth_mode="appcode",
+        token,
+        device_id=device_id,
     )
 
 
-def sign_calendar(token: str, start_ms: int, end_ms: int) -> Dict[str, Any]:
-    return request(
+def sign_calendar(token: str, start_ms: int, end_ms: int, device_id: str = "") -> Dict[str, Any]:
+    return _read_with_fallback(
         "POST",
         "/up/api/v1/user/sign/sign/info",
+        token,
         body={"startDate": start_ms, "endDate": end_ms},
-        token=token,
-        auth_mode="appcode",
+        device_id=device_id,
     )
 
 
@@ -1011,21 +1258,33 @@ def cmd_refresh(args: argparse.Namespace) -> int:
     return 0
 
 
+def _session_device_id(session: Dict[str, Any]) -> str:
+    device_id = str(session.get("deviceId") or "").strip()
+    if device_id:
+        return device_id
+    # 没有 deviceId 时用账号信息派生一个稳定值，避免每次运行换设备被风控
+    seed = str(session.get("mobile") or session.get("refreshToken") or session.get("token") or "lynkco")
+    return hashlib.sha256(seed.encode("utf-8")).hexdigest()[:32]
+
+
 def cmd_sign(args: argparse.Namespace) -> int:
     session = load_session(args.session)
     token = _require_token(args, session)
+    device_id = _session_device_id(session)
 
     # sign --status；从 auto 跳转过来时可能没有 status 字段
     if getattr(args, "status", False):
         print("=== 签到状态 day/info ===")
-        _print_json(sign_status(token))
+        _print_json(sign_status(token, device_id))
         print("=== 连续天数/补签卡 ===")
-        _print_json(continue_days(token))
+        _print_json(continue_days(token, device_id))
         return 0
 
-    print("=== 发起签到 POST /up/api/v1/user/sign/upgrade ===")
-    resp = sign_in(token)
+    print(f"=== 发起签到 POST {GW_BASE}/up/api/v1/user/sign/upgrade（原生签名）===")
+    resp = sign_in(token, device_id)
+    attempts = resp.pop("_attempts", [])
     _print_json(resp)
+
     if _ok(resp):
         data = resp.get("data") or {}
         if data.get("todayFirstSign"):
@@ -1033,9 +1292,31 @@ def cmd_sign(args: argparse.Namespace) -> int:
         else:
             print("[*] 签到接口成功（可能今日已签过）")
         return 0
+
     msg = str(resp.get("message", ""))
-    if "not.exist" in msg or "login" in msg.lower() or str(resp.get("code")) in ("401", "user-not-login"):
+    if "not.exist" in msg or "login" in msg.lower() or str(resp.get("code")) in (
+        "401",
+        "user-not-login",
+    ):
         print("[!] token 无效/过期，请重新 login 或 refresh", file=sys.stderr)
+        return 1
+
+    if attempts:
+        print("[*] 尝试过的接口：", file=sys.stderr)
+        for item in attempts:
+            r = item["resp"]
+            print(
+                f"    - {item['url']} -> HTTP {r.get('http_status', '-')} "
+                f"code={r.get('code')} {str(r.get('message', ''))[:60]}",
+                file=sys.stderr,
+            )
+    print(
+        "[!] 签名链路未通过。检查 4.3.x 原生网关密钥：\n"
+        "    python3 tools/extract_keyvault.py /path/to/lynkco.apk --save\n"
+        "    或 export LYNKCOSIGN_NATIVE_KEY=... LYNKCOSIGN_NATIVE_SECRET=...\n"
+        "    诊断：python3 lynkco_sign.py selftest",
+        file=sys.stderr,
+    )
     return 1
 
 
@@ -1044,6 +1325,93 @@ def cmd_info(args: argparse.Namespace) -> int:
     token = _require_token(args, session)
     _print_json(user_info(token))
     return 0
+
+
+def cmd_selftest(args: argparse.Namespace) -> int:
+    """探测 4.3.x 原生签名链路（不会真的签到）。"""
+    session = load_session(args.session)
+    device_id = _session_device_id(session)
+    print(f"APP_VERSION       = {APP_VERSION}")
+    print(f"GW_BASE           = {GW_BASE}")
+    app_key, app_secret = _load_native_credentials()
+    print(f"nativeAppKey      = {app_key}")
+    print(f"nativeAppSecret   = {app_secret[:4].decode()}...({len(app_secret)})")
+    print(f"gl_dev_id         = {device_id}")
+    ok = True
+
+    print("\n[1] 原生签名 + 新网关读接口（无效 token，期望业务 401）")
+    r1 = gateway_native_get(
+        "/up/api/v1/userReward/getContinueDaysAndSignCard", "invalid-probe-token", device_id
+    )
+    _print_json(r1)
+    if _is_transport_error(r1):
+        ok = False
+
+    print("\n[2] 原生签名 + 签到写接口（无效 token，不会真签到；期望业务 401）")
+    r2 = _native_sign_request("POST", GW_BASE, "/up/api/v1/user/sign/upgrade", "invalid-probe-token", device_id)
+    _print_json(r2)
+    if _is_transport_error(r2):
+        ok = False
+
+    print("\n[3] H5 key 的 CA 签名（场景密钥 /app/signature/secret）")
+    r3 = scene_secret("sign")
+    _print_json(r3)
+    if not _ok(r3):
+        ok = False
+
+    token = args.token or session.get("token")
+    if token:
+        print("\n[4] 用当前 session token 查签到状态")
+        _print_json(sign_status(token, device_id))
+        print("\n[5] 用当前 session token 查连续天数")
+        _print_json(continue_days(token, device_id))
+
+    print("\n结论:", "原生签名链路可用（只差有效 token 即可签到）" if ok else "签名链路异常，见上方响应")
+    return 0 if ok else 1
+
+
+def cmd_scene_secret(args: argparse.Namespace) -> int:
+    resp = scene_secret(args.scene, token=args.token)
+    _print_json(resp)
+    return 0 if _ok(resp) else 1
+
+
+def cmd_replay(args: argparse.Namespace) -> int:
+    """重放抓到的签到请求快照（headers/body 原样），用于验证新版本协议。"""
+    import urllib.request as _ur
+
+    path = Path(args.file).expanduser()
+    try:
+        snap = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise SystemExit(f"读取快照失败: {exc}")
+
+    url = snap.get("url") or (GW_BASE + str(snap.get("path", "/")))
+    method = str(snap.get("method", "POST")).upper()
+    headers = {str(k): str(v) for k, v in (snap.get("headers") or {}).items()}
+    body = snap.get("body")
+    data = None
+    if body is not None:
+        data = body.encode("utf-8") if isinstance(body, str) else json.dumps(body).encode()
+    req = _ur.Request(url, data=data, headers=headers, method=method)
+    print(f"> {method} {url}")
+    try:
+        with urlopen(req, timeout=30, context=SSL_CTX) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            print(f"< HTTP {resp.status}")
+            try:
+                _print_json(json.loads(raw))
+            except json.JSONDecodeError:
+                print(raw[:2000])
+            return 0
+    except HTTPError as exc:
+        raw = exc.read().decode("utf-8", errors="replace")
+        print(f"< HTTP {exc.code}")
+        print(raw[:2000])
+        return 1
+    except URLError as exc:
+        print(f"< network error: {exc.reason}", file=sys.stderr)
+        return 1
 
 
 def cmd_auto(args: argparse.Namespace) -> int:
@@ -1075,7 +1443,7 @@ def cmd_auto(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
-        description="领克 App 登录 + 签到（逆向自 lynkco-64-v4.2.3）",
+        description="领克 App 登录 + 签到（逆向自 lynkco-64-v4.3.3）",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__,
     )
@@ -1139,6 +1507,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     sub.add_parser("info", help="查询用户信息")
     sub.add_parser("auto", help="自动 refresh（如需要）+ 签到")
+    sub.add_parser("selftest", help="探测 4.3.x 网关签名/消费者授权（不会真签到）")
+
+    s = sub.add_parser("scene-secret", help="4.3.x 场景签名密钥（/app/signature/secret）")
+    s.add_argument("--scene", default="sign", help="scene code，例如 sign / user-sign")
+
+    s = sub.add_parser("replay", help="重放抓到的签到请求快照 JSON")
+    s.add_argument("file", help="快照 JSON：{url|path, method, headers, body}")
 
     return p
 
@@ -1159,6 +1534,9 @@ def main(argv: Optional[list] = None) -> int:
         "sign": cmd_sign,
         "info": cmd_info,
         "auto": cmd_auto,
+        "selftest": cmd_selftest,
+        "scene-secret": cmd_scene_secret,
+        "replay": cmd_replay,
     }
     return dispatch[args.cmd](args)
 
