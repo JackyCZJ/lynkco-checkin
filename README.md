@@ -17,8 +17,9 @@
 - Session 默认写入 `~/.lynkco_session.json`
 
 > **2026-12 状态（已验证可用）**：4.3.3 把签到写接口迁到新网关并改用 App 原生网关签名，
-> 密钥藏在 APK 的 `libkeyvault.so` 固定槽位里（XOR 混淆）。脚本按 `tools/extract_keyvault.py`
-> 本地提取的密钥（存 `~/.lynkco_secrets.json`，不进仓库）实现 iOS 原生签名；`login → sign` 已端到端跑通
+> 密钥藏在 APK 的 `libkeyvault.so` 固定槽位里（XOR 混淆，登录时并不会从服务端下发）。
+> 脚本会**在需要签名时自动按 HTTP Range 只拉官方 APK 的 libkeyvault.so 并解出密钥**
+> （约 1.4MB，不落盘、不写配置）；`login → sign` 已端到端跑通
 > （`day/info` 返回 `signStatus:1`）。密钥随版本轮换时用 `tools/extract_keyvault.py`
 > 重新提取，详见 [docs/4.3.3-analysis.md](./docs/4.3.3-analysis.md)。
 
@@ -75,8 +76,9 @@ python3 lynkco_sign.py auto
 环境变量（4.3.x 网关密钥轮换时可覆盖，无需改代码）：
 
 ```text
-LYNKCOSIGN_NATIVE_KEY      App 原生 X-Ca-Key（也可由 tools/extract_keyvault.py --save 写入 ~/.lynkco_secrets.json）
-LYNKCOSIGN_NATIVE_SECRET   对应 secret（同上；仓库不含明文，随版本轮换时重新提取）
+LYNKCOSIGN_NATIVE_KEY      App 原生 X-Ca-Key（默认留空=自动从官方 APK 在线提取）
+LYNKCOSIGN_NATIVE_SECRET   对应 secret（同上；仓库不含明文）
+LYNKCOSIGN_APK             离线兜底：指定本地 APK 路径，从它提取密钥
 LYNKCOSIGN_CA_KEY          H5 只读接口 key（默认 204644386）
 LYNKCOSIGN_CA_SECRET       对应 secret
 LYNKCOSIGN_GW_BASE         新网关地址（默认 https://app-api-gw-toc.lynkco.com）

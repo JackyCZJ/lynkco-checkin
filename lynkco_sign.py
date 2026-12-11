@@ -114,14 +114,34 @@ def _load_native_credentials() -> Tuple[str, bytes]:
         except (OSError, json.JSONDecodeError):
             pass
     if not (key and secret):
-        raise SystemExit(
-            "缺少 4.3.x 原生网关密钥（nativeAppKey/nativeAppSecret）。\n"
-            "  先从 APK 提取并保存到本地（不会进仓库）：\n"
-            "    python3 tools/extract_keyvault.py /path/to/lynkco.apk --save\n"
-            "  或手动设置环境变量：\n"
-            "    export LYNKCOSIGN_NATIVE_KEY=... LYNKCOSIGN_NATIVE_SECRET=...\n"
-            "  详见 docs/4.3.3-analysis.md"
-        )
+        # 不落盘方案：直接从官方 APK 的 libkeyvault.so 在线提取（App 自己登录时
+        # 也不会从服务端取这组密钥，它编译在 APK 的原生库里）。
+        try:
+            sys.path.insert(0, str(TOOLS_DIR))
+            import extract_keyvault as _ek
+
+            apk_path = os.getenv("LYNKCOSIGN_APK", "").strip()
+            if apk_path:
+                result = _ek.extract(apk_path)
+                if not result:
+                    raise RuntimeError(f"{apk_path} 不含 KeyVault")
+            else:
+                result = _ek.fetch_and_extract()
+            key, secret = result
+            print(
+                "[*] 已从领克官方 APK 的 libkeyvault.so 提取原生网关密钥"
+                "（在线按 Range 取，未落盘）",
+                file=sys.stderr,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise SystemExit(
+                "缺少 4.3.x 原生网关密钥，在线提取也失败了："
+                f"{exc}\n"
+                "  离线兜底（二选一）：\n"
+                "    LYNKCOSIGN_APK=/path/to/lynkco.apk python3 lynkco_sign.py sign\n"
+                "    python3 tools/extract_keyvault.py /path/to/lynkco.apk --save\n"
+                "  或手动设置 LYNKCOSIGN_NATIVE_KEY / LYNKCOSIGN_NATIVE_SECRET"
+            )
     NATIVE_APP_KEY, NATIVE_APP_SECRET = key, secret.encode("utf-8")
     return NATIVE_APP_KEY, NATIVE_APP_SECRET
 
@@ -145,6 +165,7 @@ GEETEST_CAPTCHA_ID = "c0c2cbf62cbea3fab121d32a6389585a"
 GEETEST_API = "https://captcha4.geely.com"
 
 DEFAULT_SESSION = Path.home() / ".lynkco_session.json"
+TOOLS_DIR = Path(__file__).resolve().parent / "tools"
 UA = f"okhttp/4.9.3 LynkCo/{APP_VERSION} (Android)"
 
 SSL_CTX = ssl.create_default_context()
@@ -1438,7 +1459,23 @@ def cmd_auto(args: argparse.Namespace) -> int:
         )
 
     args.token = token
-    return cmd_sign(args)
+    rc = cmd_sign(args)
+    if rc != 0 and refresh:
+        # token 可能被挤掉/过期：refresh 后重试一次，仍失败再交给用户重新登录
+        print("[*] 签到失败，尝试 refresh token 后重试...", file=sys.stderr)
+        args.refresh_token = refresh
+        if cmd_refresh(args) == 0:
+            session = load_session(args.session)
+            new_token = session.get("token")
+            if new_token:
+                args.token = new_token
+                return cmd_sign(args)
+        print(
+            "[!] refresh 也失败（常见为 user-crowded-out：手机重新登录把脚本挤下线），"
+            "需要重新 login",
+            file=sys.stderr,
+        )
+    return rc
 
 
 def build_parser() -> argparse.ArgumentParser:
