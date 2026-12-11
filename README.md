@@ -19,7 +19,8 @@
 > **2026-12 状态（已验证可用）**：4.3.3 把签到写接口迁到新网关并改用 App 原生网关签名，
 > 密钥藏在 APK 的 `libkeyvault.so` 固定槽位里（XOR 混淆，登录时并不会从服务端下发）。
 > 脚本会**在需要签名时自动按 HTTP Range 只拉官方 APK 的 libkeyvault.so 并解出密钥**
-> （约 1.4MB，不落盘、不写配置）；`login → sign` 已端到端跑通
+> （约 1.4MB，不落盘、不写配置，带 CRC 校验；版本从官方 `/app/newest/info` 自动跟随，
+> 失败会回退到已验证版本）；`login → sign` 已端到端跑通
 > （`day/info` 返回 `signStatus:1`）。密钥随版本轮换时用 `tools/extract_keyvault.py`
 > 重新提取，详见 [docs/4.3.3-analysis.md](./docs/4.3.3-analysis.md)。
 

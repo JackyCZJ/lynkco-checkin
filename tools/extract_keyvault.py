@@ -103,6 +103,8 @@ def extract(apk_path, app_key=None, app_code=None):
 VERSION_API = "https://app-api-gw-toc.lynkco.com/app/newest/info"
 APK_URL = "https://app-cdn.lynkco.com/android/lynkco-64-v{version}.apk"
 LIB_PATH = "lib/arm64-v8a/libkeyvault.so"
+# 已验证可用的版本；官方发新版时先试 newest，再退回这里（布局若不兼容会报错而不是静默出错）
+LAST_KNOWN_GOOD = "4.3.3"
 
 
 def latest_android_version(timeout=15):
@@ -122,10 +124,13 @@ def _range(url, start, end=None, timeout=60):
 
     header = f"bytes={start}-" if end is None else f"bytes={start}-{end}"
     req = _ur.Request(url, headers={"Range": header, "User-Agent": "curl/8.0"})
-    with _ur.urlopen(req, timeout=timeout) as resp:
-        if resp.status not in (200, 206):
-            raise RuntimeError(f"Range 请求失败: HTTP {resp.status}")
-        return resp.read()
+    try:
+        with _ur.urlopen(req, timeout=timeout) as resp:
+            if resp.status not in (200, 206):
+                raise RuntimeError(f"Range 请求失败: HTTP {resp.status}")
+            return resp.read()
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError(f"拉取失败 {url}（{exc}）") from exc
 
 
 def fetch_library_bytes(version=None, timeout=60):
@@ -141,13 +146,17 @@ def fetch_library_bytes(version=None, timeout=60):
         raise RuntimeError("APK 尾部未找到 zip EOCD（版本格式可能已变）")
     cd_size, cd_off = _struct.unpack("<II", tail[idx + 12:idx + 20])
     cd = _range(url, cd_off, cd_off + cd_size - 1, timeout=timeout)
+    if len(cd) != cd_size:
+        raise RuntimeError(f"zip 中央目录长度不符（{len(cd)} != {cd_size}）")
 
     pos = 0
     while pos + 46 <= len(cd):
         if cd[pos:pos + 4] != b"PK\x01\x02":
             raise RuntimeError("zip 中央目录解析失败")
         method = _struct.unpack_from("<H", cd, pos + 10)[0]
+        crc = _struct.unpack_from("<I", cd, pos + 16)[0]
         csize = _struct.unpack_from("<I", cd, pos + 20)[0]
+        usize = _struct.unpack_from("<I", cd, pos + 24)[0]
         nlen = _struct.unpack_from("<H", cd, pos + 28)[0]
         elen = _struct.unpack_from("<H", cd, pos + 30)[0]
         clen = _struct.unpack_from("<H", cd, pos + 32)[0]
@@ -166,14 +175,61 @@ def fetch_library_bytes(version=None, timeout=60):
                 data = zlib.decompress(data, -15)
             elif method != 0:
                 raise RuntimeError(f"不支持的 zip 压缩方式: {method}")
+            # 字节级校验：长度 + CRC32，必须和 zip 中央目录声明一致，
+            # 否则说明 Range 拼错了或 CDN 返回被截断，绝不能拿可疑数据去解密钥。
+            if len(data) != usize:
+                raise RuntimeError(
+                    f"libkeyvault.so 长度不符（拿到 {len(data)}，期望 {usize}）"
+                )
+            if (zlib.crc32(data) & 0xFFFFFFFF) != crc:
+                raise RuntimeError("libkeyvault.so CRC32 校验失败（数据不完整/被篡改）")
             return data
         pos += 46 + nlen + elen + clen
     raise RuntimeError(f"APK({version}) 中未找到 {LIB_PATH}")
 
 
+def _version_candidates():
+    """按 newset → 环境变量指定 → LAST_KNOWN_GOOD 的顺序给出候选版本。"""
+    versions = []
+    try:
+        versions.append(latest_android_version())
+    except Exception as exc:  # noqa: BLE001
+        print(f"[!] 查询最新版本失败: {exc}", file=__import__("sys").stderr)
+    for item in os.getenv("LYNKCOSIGN_APK_VERSIONS", "").split(","):
+        item = item.strip().lstrip("Vv")
+        if item:
+            versions.append(item)
+    versions.append(LAST_KNOWN_GOOD)
+
+    result, seen = [], set()
+    for v in versions:
+        if v not in seen:
+            seen.add(v)
+            result.append(v)
+    return result
+
+
 def fetch_and_extract(version=None):
-    """在线取 libkeyvault.so 并解出 (nativeAppKey, nativeAppSecret)，不落盘。"""
-    return extract_from_library(fetch_library_bytes(version))
+    """在线取 libkeyvault.so 并解出 (nativeAppKey, nativeAppSecret)，不落盘。
+
+    App 更新（CDN 换版本/换密钥）时这里会自动跟到新版本；若 KeyVault 布局
+    变化导致解不出来，会逐个候选版本尝试并最终抛出明确错误，不会返回可疑值。
+    """
+    import sys as _sys
+
+    if version:
+        return extract_from_library(fetch_library_bytes(version))
+
+    last_error = None
+    for candidate in _version_candidates():
+        try:
+            result = extract_from_library(fetch_library_bytes(candidate))
+            print(f"[*] 使用 APK v{candidate} 的 KeyVault", file=_sys.stderr)
+            return result
+        except Exception as exc:  # noqa: BLE001
+            last_error = exc
+            print(f"[!] APK v{candidate} 提取失败: {exc}", file=_sys.stderr)
+    raise RuntimeError(f"所有候选版本提取失败，最后一次: {last_error}")
 
 
 def main(argv=None):
@@ -201,12 +257,15 @@ def main(argv=None):
     )
     args = parser.parse_args(argv)
 
-    if args.apk:
-        result = extract(args.apk)
-    elif args.fetch:
-        result = fetch_and_extract(args.version)
-    else:
-        parser.error("请给出 APK 路径，或用 --fetch 从官方 CDN 在线取")
+    try:
+        if args.apk:
+            result = extract(args.apk)
+        elif args.fetch:
+            result = fetch_and_extract(args.version)
+        else:
+            parser.error("请给出 APK 路径，或用 --fetch 从官方 CDN 在线取")
+    except Exception as exc:  # noqa: BLE001
+        raise SystemExit(f"[!] 提取失败: {exc}")
     if result is None:
         raise SystemExit("该 APK 不含 KeyVault（可能是旧版本），需走模拟器/JDWP 提取")
     key, secret = result
